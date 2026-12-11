@@ -1,0 +1,203 @@
+# =============================================================================
+# LOCAL SURPLUS FOOD FINDER - MVP PROTOTYPE
+# Tech: FastAPI, SQLite, Folium Maps, Stripe, AR Preview Simulation
+# =============================================================================
+
+import streamlit as st
+import sqlite3
+import pandas as pd
+import folium
+from streamlit_folium import st_folium
+from datetime import datetime, timedelta
+import json
+import uuid
+import hashlib
+from geopy.distance import geodesic
+import requests
+from PIL import Image, ImageDraw, ImageFont
+import io
+import stripe
+import os
+
+# 1. DATABASE SETUP (SQLite - Patched with check_same_thread=False for Streamlit Cloud)
+@st.cache_resource
+def init_db():
+    # Streamlit runs in multiple threads, so check_same_thread=False is required
+    conn = sqlite3.connect('food_finder.db', check_same_thread=False)
+    c = conn.cursor()
+
+    # Businesses table
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS businesses (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        lat REAL,
+        lng REAL,
+        address TEXT,
+        subscription_tier TEXT DEFAULT 'basic'
+    )
+    ''')
+
+    # Food items table
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS food_items (
+        id TEXT PRIMARY KEY,
+        business_id TEXT,
+        name TEXT,
+        description TEXT,
+        original_price REAL,
+        deal_price REAL,
+        expires_at TEXT,
+        image_url TEXT,
+        quantity INTEGER,
+        category TEXT,
+        FOREIGN KEY(business_id) REFERENCES businesses(id)
+    )
+    ''')
+
+    # Orders table
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS orders (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        item_id TEXT,
+        quantity INTEGER,
+        total_price REAL,
+        status TEXT DEFAULT 'pending',
+        created_at TEXT,
+        green_points INTEGER
+    )
+    ''')
+
+    # Users table
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        email TEXT,
+        green_points INTEGER DEFAULT 0,
+        lat REAL,
+        lng REAL
+    )
+    ''')
+
+    conn.commit()
+    return conn
+
+# 2. SAMPLE DATA (Seed demo businesses & items)
+def seed_demo_data(conn):
+    c = conn.cursor()
+
+    # Demo businesses
+    businesses = [
+        ('cafe1', 'Green Cafe', 37.7749, -122.4194, '123 Main St, SF', 'premium'),
+        ('bakery1', 'Fresh Bakery', 37.7849, -122.4094, '456 Oak St, SF', 'basic'),
+        ('grocery1', 'Eco Mart', 37.7649, -122.4294, '789 Pine St, SF', 'premium')
+    ]
+
+    for biz_id, name, lat, lng, addr, tier in businesses:
+        c.execute("INSERT OR IGNORE INTO businesses VALUES (?, ?, ?, ?, ?, ?)",
+                 (biz_id, name, lat, lng, addr, tier))
+
+    # Demo food items (expiring soon)
+    items = [
+        ('item1', 'cafe1', 'Veggie Pasta Box', 'Organic pasta with seasonal veggies', 15.0, 5.0,
+         (datetime.now() + timedelta(hours=3)).isoformat(), 'https://via.placeholder.com/300x200?text=Pasta', 10, 'lunch'),
+        ('item2', 'bakery1', 'Croissant Pack (6pc)', 'Fresh baked, best by tonight', 12.0, 4.0,
+         (datetime.now() + timedelta(hours=2)).isoformat(), 'https://via.placeholder.com/300x200?text=Croissants', 15, 'snack'),
+        ('item3', 'grocery1', 'Organic Salad Kit', 'Pre-washed greens + dressing', 8.0, 3.0,
+         (datetime.now() + timedelta(hours=4)).isoformat(), 'https://via.placeholder.com/300x200?text=Salad', 8, 'lunch')
+    ]
+
+    for item_id, biz_id, name, desc, orig_p, deal_p, expires, img, qty, cat in items:
+        c.execute("INSERT OR IGNORE INTO food_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (item_id, biz_id, name, desc, orig_p, deal_p, expires, img, qty, cat))
+
+    conn.commit()
+
+# 3. BUSINESS FUNCTIONS
+def get_nearby_items(conn, user_lat, user_lng, radius_km=5):
+    """Get food items within radius, sorted by expiry"""
+    c = conn.cursor()
+    c.execute('''
+    SELECT fi.*, b.name as business_name, b.address,
+           (6371 * acos(cos(radians(?)) * cos(radians(b.lat)) *
+           cos(radians(b.lng) - radians(?)) + sin(radians(?)) *
+           sin(radians(b.lat)))) AS distance
+    FROM food_items fi
+    JOIN businesses b ON fi.business_id = b.id
+    WHERE (6371 * acos(cos(radians(?)) * cos(radians(b.lat)) *
+           cos(radians(b.lng) - radians(?)) + sin(radians(?)) *
+           sin(radians(b.lat)))) < ?
+    AND fi.expires_at > ?
+    AND fi.quantity > 0
+    ORDER BY fi.expires_at ASC
+    ''', (user_lat, user_lng, user_lat, user_lat, user_lng, user_lat, radius_km,
+          datetime.now().isoformat()))
+
+    return pd.DataFrame(c.fetchall(), columns=[
+        'id', 'business_id', 'name', 'description', 'original_price', 'deal_price',
+        'expires_at', 'image_url', 'quantity', 'category', 'business_name',
+        'address', 'distance'
+    ])
+
+# 4. AR PREVIEW SIMULATION
+def generate_ar_preview(image_url, food_name):
+    try:
+        plate_img = Image.new('RGB', (300, 200), color='white')
+        draw = ImageDraw.Draw(plate_img)
+        draw.ellipse([50, 50, 250, 150], fill='lightgreen')
+        try:
+            font = ImageFont.truetype("arial.ttf", 20)
+        except:
+            font = ImageFont.load_default()
+        draw.text((60, 80), food_name, fill='darkgreen', font=font)
+        draw.text((60, 110), "AR Preview", fill='gray', font=font)
+        img_buffer = io.BytesIO()
+        plate_img.save(img_buffer, format='PNG')
+        img_buffer.seek(0)
+        return img_buffer
+    except:
+        return None
+
+# 5. GREEN POINTS SYSTEM
+def calculate_green_points(savings):
+    return int(savings * 1.5)
+
+# 6. STRIPE PAYMENT INTEGRATION
+stripe.api_key = "sk_test_51..."
+
+def create_payment_intent(amount, item_name):
+    try:
+        intent = stripe.PaymentIntent.create(
+            amount=int(amount * 100),
+            currency='usd',
+            metadata={'item': item_name}
+        )
+        return intent.client_secret
+    except:
+        return None
+
+# 7. STREAMLIT FRONTEND APP
+def run_app():
+    st.set_page_config(page_title="Food Finder MVP", layout="wide")
+    st.title("🌱 Local Surplus Food Finder")
+    st.markdown("**Save food. Save money. Save the planet.**")
+
+    conn = init_db()
+    seed_demo_data(conn)
+
+    with st.sidebar:
+        st.header("👤 Your Profile")
+        user_name = st.text_input("Name", "Eco Shopper")
+        user_email = st.text_input("Email", "user@example.com")
+        st.subheader("📍 Set Location")
+        user_lat = st.number_input("Latitude", value=37.7749)
+        user_lng = st.number_input("Longitude", value=-122.4194)
+        if st.button("Use Current Location"):
+            st.success("Location set!")
+        st.metric("Green Points", 245)
+        if st.button("Redeem Points"):
+            st.success("🎉 Free Coffee Voucher unlocked!")
+
+    tab1, tab2, tab3 = st.tabs([
